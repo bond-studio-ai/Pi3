@@ -26,9 +26,12 @@ if __name__ == '__main__':
         args.interval = 10 if args.data_path.endswith('.mp4') else 1
     print(f'Sampling interval: {args.interval}')
 
-    # 1. Prepare model
-    print(f"Loading model...")
+    # 1. Validate inputs before fetching model weights.
     device = torch.device(args.device)
+    imgs, _ = load_multimodal_data(args.data_path, interval=args.interval, device=device)
+
+    # 2. Prepare model
+    print("Loading model...")
     if args.ckpt is not None:
         model = Pi3X().to(device).eval()
         if args.ckpt.endswith('.safetensors'):
@@ -43,10 +46,6 @@ if __name__ == '__main__':
         # or download checkpoints from `https://huggingface.co/yyfz233/Pi3X/resolve/main/model.safetensors`, and `--ckpt ckpts/model.safetensors`
 
     pipe = Pi3XVO(model)
-
-    # 2. Prepare input data
-    # Load images (Required)
-    imgs, _ = load_multimodal_data(args.data_path, conditions=None, interval=args.interval, device=device) 
 
     # 3. Infer
     print("Running model inference...")
