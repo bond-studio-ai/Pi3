@@ -1,3 +1,4 @@
+import asyncio
 import os
 import cv2
 import torch
@@ -868,26 +869,41 @@ if __name__ == '__main__':
 
         session_state = gr.State(DemoSession(), delete_callback=DemoSession.clear)
 
-        async def prepare(session, input_video, input_images, interval=-1):
-            return await session.prepare(update_gallery_on_upload, input_video, input_images, interval)
+        def session_for(request: gr.Request) -> DemoSession:
+            # State components in a listener signature add positional slots to
+            # raw HTTP and queue payloads even when absent from the API schema.
+            if not request.session_hash:
+                return DemoSession()
+            state = demo.state_holder[request.session_hash]
+            if session_state._id not in state:
+                state[session_state._id] = DemoSession()
+            return state[session_state._id]
 
-        async def start_submit(session):
-            session.start_submit()
+        async def prepare(request: gr.Request, input_video, input_images, interval=-1):
+            if not request.session_hash:
+                # Stateless callers retain the directory returned by this API.
+                return await asyncio.to_thread(update_gallery_on_upload, input_video, input_images, interval)
+            return await session_for(request).prepare(update_gallery_on_upload, input_video, input_images, interval)
+
+        async def start_submit(request: gr.Request):
+            session_for(request).start_submit()
             return clear_fields()
 
-        async def show_submit_log(session):
-            return update_log() if session.submit_is_current() else gr.skip()
+        async def show_submit_log(request: gr.Request):
+            return update_log() if session_for(request).submit_is_current() else gr.skip()
 
-        async def reconstruct(session, target_dir, conf_thres=3.0, frame_filter="All", show_cam=True):
-            return await session.reconstruct(_reconstruct_scene, target_dir, conf_thres, frame_filter, show_cam)
+        async def reconstruct(request: gr.Request, target_dir, conf_thres=3.0, frame_filter="All", show_cam=True):
+            return await session_for(request).reconstruct(
+                _reconstruct_scene, target_dir, conf_thres, frame_filter, show_cam
+            )
 
-        async def visualize(session, target_dir, conf_thres, frame_filter, show_cam, is_example):
-            return await session.visualize(_render_visualization, target_dir, conf_thres, frame_filter, show_cam, is_example)
+        async def visualize(request: gr.Request, target_dir, conf_thres, frame_filter, show_cam, is_example):
+            return await session_for(request).visualize(
+                _render_visualization, target_dir, conf_thres, frame_filter, show_cam, is_example
+            )
 
-        async def clear_session(session):
-            session.clear()
-
-        clear_btn.click(clear_session, session_state, [], api_name=False)
+        async def clear_session(request: gr.Request):
+            session_for(request).clear()
 
         # -------------------------------------------------------------------------
         # "Reconstruct" button logic:
@@ -896,13 +912,12 @@ if __name__ == '__main__':
         #  - gradio_demo(...) with the existing target_dir
         #  - Then set is_example = "False"
         # -------------------------------------------------------------------------
-        submit_btn.click(fn=start_submit, inputs=[session_state], outputs=[reconstruction_output], api_name="clear_fields").then(
-            fn=show_submit_log, inputs=[session_state], outputs=[log_output], api_name="update_log"
+        submit_btn.click(fn=start_submit, inputs=[], outputs=[reconstruction_output], api_name="clear_fields").then(
+            fn=show_submit_log, inputs=[], outputs=[log_output], api_name="update_log"
         ).then(
             fn=reconstruct,
             api_name="gradio_demo",
             inputs=[
-                session_state,
                 target_dir_output,
                 conf_thres,
                 frame_filter,
@@ -919,7 +934,7 @@ if __name__ == '__main__':
         for control in (conf_thres, frame_filter, show_cam):
             control.change(
                 fn=visualize,
-                inputs=[session_state, target_dir_output, conf_thres, frame_filter, show_cam, is_example],
+                inputs=[target_dir_output, conf_thres, frame_filter, show_cam, is_example],
                 outputs=[reconstruction_output, log_output],
                 api_name="update_visualization",
             )
@@ -928,8 +943,11 @@ if __name__ == '__main__':
             source.change(
                 fn=prepare,
                 api_name="update_gallery_on_upload",
-                inputs=[session_state, input_video, input_images, interval],
-                outputs=[reconstruction_output, target_dir_output, image_gallery, log_output, session_state],
+                inputs=[input_video, input_images, interval],
+                outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
             )
+
+        # Append the private reset after existing, index-addressable events.
+        clear_btn.click(clear_session, [], [], api_name=False)
 
     demo.queue(max_size=20).launch(show_error=True, share=True)
