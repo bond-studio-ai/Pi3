@@ -46,13 +46,13 @@ class GalleryQueueTest(unittest.IsolatedAsyncioTestCase):
 
     async def enqueue(self, name, inputs, session="demo"):
         fn = self.functions[name]
-        values = iter(inputs)
-        data = [None if component.stateful else next(values) for component in fn.inputs]
+        # Use the original positional HTTP arguments without hidden placeholders.
+        self.assertEqual(len(fn.inputs), len(inputs))
         request = Request({
             "type": "http", "method": "POST", "scheme": "http", "server": ("test", 80),
             "path": "/gradio_api/queue/join", "headers": [], "query_string": b"",
         })
-        body = PredictBodyInternal(fn_index=fn._id, session_hash=session, data=data)
+        body = PredictBodyInternal(fn_index=fn._id, session_hash=session, data=inputs)
         ok, event, _ = await self.queue.push(body, request, None)
         self.assertTrue(ok)
         return event
@@ -74,6 +74,7 @@ class GalleryQueueTest(unittest.IsolatedAsyncioTestCase):
         event = await self.enqueue("update_gallery_on_upload_1", [None, [file], None], session)
         message = await self.result(event, session)
         self.assertTrue(message.success)
+        self.assertEqual(len(message.output["data"]), 4)
         return message.output["data"][1]
 
     def predictions(self, value):

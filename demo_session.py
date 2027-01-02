@@ -88,12 +88,12 @@ class DemoSession:
             if self.selection is not pending:
                 return gr.skip()
             self.clear()
-            return None, None, None, str(error), self
+            return None, None, None, str(error)
 
         if self.selection is not pending:
             return gr.skip()
         self.selection = selection
-        return None, directory, paths, log, self
+        return None, directory, paths, log
 
     def _selection_for(self, target_dir):
         may_borrow = self.selection is Empty.INITIAL or (
