@@ -5,12 +5,14 @@ import numpy as np
 import gradio as gr
 import sys
 import shutil
-from datetime import datetime
+import tempfile
+from contextlib import contextmanager
 import glob
 import gc
 import time
 # import spaces         # only for web demo
 
+from demo_session import DemoSession, NO_RECONSTRUCTION, Reconstruction
 from pi3.utils.geometry import se3_inverse, homogenize_points, depth_normal_edge
 from pi3.models.pi3 import Pi3
 from pi3.utils.basic import load_images_as_tensor
@@ -332,59 +334,60 @@ def handle_uploads(input_video, input_images, interval=-1):
     gc.collect()
     torch.cuda.empty_cache()
 
-    # Create a unique folder name
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    target_dir = f"input_images_{timestamp}"
+    target_dir = os.path.relpath(tempfile.mkdtemp(prefix="input_images_", dir="."))
     target_dir_images = os.path.join(target_dir, "images")
+    try:
+        os.mkdir(target_dir_images)
+        image_paths = []
 
-    # Clean up if somehow that folder already exists
-    if os.path.exists(target_dir):
-        shutil.rmtree(target_dir)
-    os.makedirs(target_dir, exist_ok=True)
-    os.makedirs(target_dir_images, exist_ok=True)
+        # --- Handle images ---
+        if input_images is not None:
+            if interval is not None and interval > 0:
+                input_images = input_images[::max(1, int(interval))]
 
-    image_paths = []
+            for file_data in input_images:
+                if isinstance(file_data, dict) and "name" in file_data:
+                    file_path = file_data["name"]
+                else:
+                    file_path = file_data
+                dst_path = os.path.join(target_dir_images, os.path.basename(file_path))
+                shutil.copy(file_path, dst_path)
+                image_paths.append(dst_path)
 
-    # --- Handle images ---
-    if input_images is not None:
-        if interval is not None and interval > 0:
-            input_images = input_images[::interval]
-
-        for file_data in input_images:
-            if isinstance(file_data, dict) and "name" in file_data:
-                file_path = file_data["name"]
+        # --- Handle video ---
+        if input_video is not None:
+            if isinstance(input_video, dict) and "name" in input_video:
+                video_path = input_video["name"]
             else:
-                file_path = file_data
-            dst_path = os.path.join(target_dir_images, os.path.basename(file_path))
-            shutil.copy(file_path, dst_path)
-            image_paths.append(dst_path)
-        
-    # --- Handle video ---
-    if input_video is not None:
-        if isinstance(input_video, dict) and "name" in input_video:
-            video_path = input_video["name"]
-        else:
-            video_path = input_video
+                video_path = input_video
 
-        vs = cv2.VideoCapture(video_path)
-        fps = vs.get(cv2.CAP_PROP_FPS)
-        if interval is not None and interval > 0:
-            frame_interval = interval
-        else:
-            frame_interval = int(fps * 1)  # 1 frame/sec
+            vs = cv2.VideoCapture(video_path)
+            try:
+                fps = vs.get(cv2.CAP_PROP_FPS)
+                if interval is not None and interval > 0:
+                    frame_interval = max(1, int(interval))
+                else:
+                    frame_interval = max(1, int(fps))  # 1 frame/sec
 
-        count = 0
-        video_frame_num = 0
-        while True:
-            gotit, frame = vs.read()
-            if not gotit:
-                break
-            count += 1
-            if count % frame_interval == 0:
-                image_path = os.path.join(target_dir_images, f"{video_frame_num:06}.png")
-                cv2.imwrite(image_path, frame)
-                image_paths.append(image_path)
-                video_frame_num += 1
+                count = 0
+                video_frame_num = 0
+                while True:
+                    gotit, frame = vs.read()
+                    if not gotit:
+                        break
+                    count += 1
+                    if count % frame_interval == 0:
+                        image_path = os.path.join(target_dir_images, f"{video_frame_num:06}.png")
+                        if not cv2.imwrite(image_path, frame):
+                            raise OSError("Could not save a video frame. Please retry the upload.")
+                        image_paths.append(image_path)
+                        video_frame_num += 1
+
+            finally:
+                vs.release()
+    except Exception:
+        shutil.rmtree(target_dir)
+        raise
 
     # Sort final images for gallery
     image_paths = sorted(image_paths)
@@ -406,6 +409,9 @@ def update_gallery_on_upload(input_video, input_images, interval=-1):
     if not input_video and not input_images:
         return None, None, None, None
     target_dir, image_paths = handle_uploads(input_video, input_images, interval=interval)
+    if not image_paths:
+        shutil.rmtree(target_dir)
+        return None, None, None, "No frames found. Please check the upload and sampling interval."
     return None, target_dir, image_paths, "Upload complete. Click 'Reconstruct' to begin 3D processing."
 
 
@@ -423,9 +429,27 @@ def gradio_demo(
     """
     Perform reconstruction using the already-created target_dir/images.
     """
-    if not os.path.isdir(target_dir) or target_dir == "None":
+    if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
         return None, "No valid target directory found. Please upload first.", None, None
 
+    return _reconstruct_scene(target_dir, conf_thres, frame_filter, show_cam).outputs()
+
+
+@contextmanager
+def _atomic_output(path):
+    # Direct API clients may reuse the same target directory across sessions.
+    # Publish complete files even if a model, exporter, or disk write fails.
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), suffix=os.path.splitext(path)[1], delete=False) as output:
+        temporary_path = output.name
+    try:
+        yield temporary_path
+        os.replace(temporary_path, path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def _reconstruct_scene(target_dir, conf_thres, frame_filter, show_cam):
     start_time = time.time()
     gc.collect()
     torch.cuda.empty_cache()
@@ -440,12 +464,8 @@ def gradio_demo(
     with torch.no_grad():
         predictions = run_model(target_dir, model)
 
-    # Save predictions
-    prediction_save_path = os.path.join(target_dir, "predictions.npz")
-    np.savez(prediction_save_path, **predictions)
-
     # Handle None frame_filter
-    if frame_filter is None:
+    if frame_filter not in frame_filter_choices:
         frame_filter = "All"
 
     # Build a GLB file name
@@ -458,7 +478,13 @@ def gradio_demo(
         filter_by_frames=frame_filter,
         show_cam=show_cam,
     )
-    glbscene.export(file_obj=glbfile)
+    with _atomic_output(glbfile) as output:
+        glbscene.export(file_obj=output)
+
+    # Save predictions
+    prediction_save_path = os.path.join(target_dir, "predictions.npz")
+    with _atomic_output(prediction_save_path) as output:
+        np.savez(output, **predictions)
 
     # Cleanup
     del predictions
@@ -469,7 +495,7 @@ def gradio_demo(
     print(f"Total time: {end_time - start_time:.2f} seconds (including IO)")
     log_msg = f"Reconstruction Success ({len(all_files)} frames). Waiting for visualization."
 
-    return glbfile, log_msg, gr.Dropdown(choices=frame_filter_choices, value=frame_filter, interactive=True)
+    return Reconstruction(glbfile, log_msg, frame_filter, frame_filter_choices)
 
 
 # -------------------------------------------------------------------------
@@ -499,22 +525,22 @@ def build_glb_path(target_dir, conf_thres, frame_filter, show_cam):
     )
 
 
-def update_visualization(
-    target_dir, conf_thres, frame_filter, show_cam, is_example
-):
+def update_visualization(target_dir, conf_thres, frame_filter, show_cam, is_example):
+    return _render_visualization(target_dir, conf_thres, frame_filter, show_cam, is_example, use_cached_render=True)
+
+
+def _render_visualization(target_dir, conf_thres, frame_filter, show_cam, is_example, *, use_cached_render):
     """
     Reload saved predictions from npz, create (or reuse) the GLB for new parameters,
     and return it for the 3D viewer. If is_example == "True", skip.
     """
 
     # If it's an example click, skip as requested
-    no_reconstruction_msg = "No reconstruction available. Please click the Reconstruct button first."
-
     if is_example == "True":
-        return None, no_reconstruction_msg
+        return None, NO_RECONSTRUCTION
 
     if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
-        return None, no_reconstruction_msg
+        return None, NO_RECONSTRUCTION
 
     predictions_path = os.path.join(target_dir, "predictions.npz")
     if not os.path.exists(predictions_path):
@@ -527,19 +553,19 @@ def update_visualization(
         "camera_poses",
     ]
 
-    loaded = np.load(predictions_path)
-    predictions = {key: np.array(loaded[key]) for key in key_list}
-
     glbfile = build_glb_path(target_dir, conf_thres, frame_filter, show_cam)
 
-    if not os.path.exists(glbfile):
+    if not use_cached_render or not os.path.exists(glbfile):
+        with np.load(predictions_path) as loaded:
+            predictions = {key: np.array(loaded[key]) for key in key_list}
         glbscene = predictions_to_glb(
             predictions,
             conf_thres=conf_thres,
             filter_by_frames=frame_filter,
             show_cam=show_cam,
         )
-        glbscene.export(file_obj=glbfile)
+        with _atomic_output(glbfile) as output:
+            glbscene.export(file_obj=output)
 
     return glbfile, "Updating Visualization"
 
@@ -823,27 +849,6 @@ if __name__ == '__main__':
             [valley, None, 1, 20, True],
         ]
 
-        def example_pipeline(
-            input_video,
-            input_images,
-            interval,
-            conf_thres,
-            show_cam,
-        ):
-            """
-            1) Copy example images to new target_dir
-            2) Reconstruct
-            3) Return model3D + logs + new_dir + updated dropdown + gallery
-            We do NOT return is_example. It's just an input.
-            """
-            target_dir, image_paths = handle_uploads(input_video, input_images, interval)
-            # Always use "All" for frame_filter in examples
-            frame_filter = "All"
-            glbfile, log_msg, dropdown = gradio_demo(
-                target_dir, conf_thres, frame_filter, show_cam
-            )
-            return glbfile, log_msg, target_dir, dropdown, image_paths
-
         gr.Markdown("Click any row to load an example.", elem_classes=["example-log"])
 
         gr.Examples(
@@ -856,11 +861,33 @@ if __name__ == '__main__':
                 show_cam,
             ],
             outputs=[reconstruction_output, log_output, target_dir_output, frame_filter, image_gallery],
-            fn=example_pipeline,
             cache_examples=False,
             examples_per_page=50,
             run_on_click=False,
         )
+
+        session_state = gr.State(DemoSession(), delete_callback=DemoSession.clear)
+
+        async def prepare(session, input_video, input_images, interval=-1):
+            return await session.prepare(update_gallery_on_upload, input_video, input_images, interval)
+
+        async def start_submit(session):
+            session.start_submit()
+            return clear_fields()
+
+        async def show_submit_log(session):
+            return update_log() if session.submit_is_current() else gr.skip()
+
+        async def reconstruct(session, target_dir, conf_thres=3.0, frame_filter="All", show_cam=True):
+            return await session.reconstruct(_reconstruct_scene, target_dir, conf_thres, frame_filter, show_cam)
+
+        async def visualize(session, target_dir, conf_thres, frame_filter, show_cam, is_example):
+            return await session.visualize(_render_visualization, target_dir, conf_thres, frame_filter, show_cam, is_example)
+
+        async def clear_session(session):
+            session.clear()
+
+        clear_btn.click(clear_session, session_state, [], api_name=False)
 
         # -------------------------------------------------------------------------
         # "Reconstruct" button logic:
@@ -869,11 +896,13 @@ if __name__ == '__main__':
         #  - gradio_demo(...) with the existing target_dir
         #  - Then set is_example = "False"
         # -------------------------------------------------------------------------
-        submit_btn.click(fn=clear_fields, inputs=[], outputs=[reconstruction_output]).then(
-            fn=update_log, inputs=[], outputs=[log_output]
+        submit_btn.click(fn=start_submit, inputs=[session_state], outputs=[reconstruction_output], api_name="clear_fields").then(
+            fn=show_submit_log, inputs=[session_state], outputs=[log_output], api_name="update_log"
         ).then(
-            fn=gradio_demo,
+            fn=reconstruct,
+            api_name="gradio_demo",
             inputs=[
+                session_state,
                 target_dir_output,
                 conf_thres,
                 frame_filter,
@@ -887,53 +916,20 @@ if __name__ == '__main__':
         # -------------------------------------------------------------------------
         # Real-time Visualization Updates
         # -------------------------------------------------------------------------
-        conf_thres.change(
-            update_visualization,
-            [
-                target_dir_output,
-                conf_thres,
-                frame_filter,
-                show_cam,
-                is_example,
-            ],
-            [reconstruction_output, log_output],
-        )
-        frame_filter.change(
-            update_visualization,
-            [
-                target_dir_output,
-                conf_thres,
-                frame_filter,
-                show_cam,
-                is_example,
-            ],
-            [reconstruction_output, log_output],
-        )
-    
-        show_cam.change(
-            update_visualization,
-            [
-                target_dir_output,
-                conf_thres,
-                frame_filter,
-                show_cam,
-                is_example,
-            ],
-            [reconstruction_output, log_output],
-        )
+        for control in (conf_thres, frame_filter, show_cam):
+            control.change(
+                fn=visualize,
+                inputs=[session_state, target_dir_output, conf_thres, frame_filter, show_cam, is_example],
+                outputs=[reconstruction_output, log_output],
+                api_name="update_visualization",
+            )
 
-        # -------------------------------------------------------------------------
-        # Auto-update gallery whenever user uploads or changes their files
-        # -------------------------------------------------------------------------
-        input_video.change(
-            fn=update_gallery_on_upload,
-            inputs=[input_video, input_images, interval],
-            outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
-        )
-        input_images.change(
-            fn=update_gallery_on_upload,
-            inputs=[input_video, input_images, interval],
-            outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
-        )
+        for source in (input_video, input_images):
+            source.change(
+                fn=prepare,
+                api_name="update_gallery_on_upload",
+                inputs=[session_state, input_video, input_images, interval],
+                outputs=[reconstruction_output, target_dir_output, image_gallery, log_output, session_state],
+            )
 
     demo.queue(max_size=20).launch(show_error=True, share=True)
